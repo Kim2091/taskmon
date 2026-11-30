@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Task Monitor
+GenericName=System Monitor
+Comment=Processes, CPU, memory, disk, network, GPU and sensor monitor
+Exec=taskmon
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=task;manager;process;cpu;gpu;memory;btop;
+StartupWMClass=io.github.Kim2091.taskmon
+StartupNotify=true
