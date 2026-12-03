@@ -4,6 +4,7 @@ Uses the same sources btop++ reads: /proc and psutil for CPU, memory,
 disks, network and processes; hwmon for sensors; nvidia-smi and amdgpu
 sysfs for GPUs.
 """
+import ctypes
 import glob
 import os
 import re
@@ -175,6 +176,21 @@ def _lspci_name(slot):
         return "AMD GPU"
 
 
+# Raphael (Ryzen 7000) and Granite Ridge (Ryzen 9000) iGPUs, whose socket power
+# the kernel reports 1000x too small.
+MW_SOCKET_IDS = {"0x164e", "0x13c0"}
+
+
+def _is_apu(dev):
+    """APUs publish gpu_metrics in format 2 or 3; discrete cards use format 1."""
+    try:
+        with open(dev + "/gpu_metrics", "rb") as f:
+            head = f.read(4)
+        return len(head) == 4 and head[2] in (2, 3)
+    except OSError:
+        return False
+
+
 class AmdReader:
     def __init__(self):
         self.cards = []
@@ -187,8 +203,10 @@ class AmdReader:
             hw = glob.glob(dev + "/hwmon/hwmon*")
             slot = os.path.basename(os.path.realpath(dev))
             self.cards.append({"dev": dev, "hwmon": hw[0] if hw else None,
-                               "name": _lspci_name(slot),
-                               "id": "amd" + os.path.basename(card)})
+                               "name": _lspci_name(slot), "slot": slot,
+                               "id": "amd" + os.path.basename(card),
+                               "apu": _is_apu(dev),
+                               "pci_id": (_read(dev + "/device") or "").lower()})
 
     def read(self):
         out = []
@@ -198,8 +216,17 @@ class AmdReader:
             power = None
             if hw:
                 power = g(hw + "/power1_average") or g(hw + "/power1_input")
+            socket = None
+            if c["apu"]:
+                # An integrated GPU's power reading is the whole CPU socket's, so it
+                # isn't the graphics alone. Ryzen 7000/9000 desktop chips report it
+                # in mW where the kernel expects µW.
+                if power and c["pci_id"] in MW_SOCKET_IDS and power < 1e6:
+                    power *= 1000
+                socket, power = (power / 1e6 if power else None), None
             out.append({
                 "id": c["id"], "vendor": "AMD", "name": c["name"],
+                "integrated": c["apu"], "socket_power": socket,
                 "util": g(dev + "/gpu_busy_percent"),
                 "vcn": g(dev + "/vcn_busy_percent"),
                 "vram_used": g(dev + "/mem_info_vram_used") or 0,
@@ -212,6 +239,246 @@ class AmdReader:
             })
         return out
 
+# ---------------------------------------------------------------- per-process GPU use
+
+class _NvmlProcInfo(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("used", ctypes.c_ulonglong),
+                ("gpu_instance", ctypes.c_uint), ("compute_instance", ctypes.c_uint)]
+
+
+class _NvmlUtilSample(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("ts", ctypes.c_ulonglong), ("sm", ctypes.c_uint),
+                ("mem", ctypes.c_uint), ("enc", ctypes.c_uint), ("dec", ctypes.c_uint)]
+
+
+class Nvml:
+    """Per-process VRAM and utilization from libnvidia-ml (the library behind nvidia-smi)."""
+
+    NOT_AVAILABLE = 0xFFFFFFFFFFFFFFFF
+
+    def __init__(self):
+        self.handles = []
+        try:
+            self.lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if self.lib.nvmlInit_v2() != 0:
+                return
+        except (OSError, AttributeError):
+            return
+        n = ctypes.c_uint()
+        if self.lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) != 0:
+            return
+        for i in range(n.value):
+            h = ctypes.c_void_p()
+            if self.lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) == 0:
+                self.handles.append(("nvidia%d" % i, h))
+        self.last_ts = {}
+
+    def _fn(self, *names):
+        for name in names:
+            f = getattr(self.lib, name, None)
+            if f is not None:
+                return f
+        return None
+
+    def processes(self):
+        """{gpu_id: {pid: {"vram": bytes, "kind": "Graphics"/"Compute"/..., "util": %}}}"""
+        out = {}
+        for gid, h in self.handles:
+            procs = {}
+            for names, kind in (
+                    (("nvmlDeviceGetGraphicsRunningProcesses_v3",
+                      "nvmlDeviceGetGraphicsRunningProcesses_v2"), "Graphics"),
+                    (("nvmlDeviceGetComputeRunningProcesses_v3",
+                      "nvmlDeviceGetComputeRunningProcesses_v2"), "Compute")):
+                f = self._fn(*names)
+                if f is None:
+                    continue
+                cnt = ctypes.c_uint(512)
+                arr = (_NvmlProcInfo * 512)()
+                if f(h, ctypes.byref(cnt), arr) != 0:
+                    continue
+                for i in range(cnt.value):
+                    p = arr[i]
+                    used = 0 if p.used == self.NOT_AVAILABLE else p.used
+                    e = procs.setdefault(p.pid, {"vram": 0, "kinds": set(), "util": 0.0})
+                    e["vram"] = max(e["vram"], used)  # C+G processes appear in both lists
+                    e["kinds"].add(kind)
+            # Utilization samples since the last call.
+            ts = self.last_ts.get(gid) or int((time.time() - 2) * 1e6)
+            cnt = ctypes.c_uint(0)
+            f = self.lib.nvmlDeviceGetProcessUtilization
+            if f(h, None, ctypes.byref(cnt), ctypes.c_ulonglong(ts)) == 7 and cnt.value:
+                arr = (_NvmlUtilSample * cnt.value)()
+                if f(h, arr, ctypes.byref(cnt), ctypes.c_ulonglong(ts)) == 0:
+                    newest = ts
+                    for i in range(cnt.value):
+                        smp = arr[i]
+                        newest = max(newest, smp.ts)
+                        e = procs.setdefault(smp.pid, {"vram": 0, "kinds": set(), "util": 0.0})
+                        e["util"] = max(e["util"], float(smp.sm))
+                    self.last_ts[gid] = newest
+            for e in procs.values():
+                k = e.pop("kinds")
+                e["kind"] = "Graphics + Compute" if len(k) == 2 else (k.pop() if k else "")
+            out[gid] = procs
+        return out
+
+
+def amd_fdinfo(pids, slot_to_id):
+    """Per-process VRAM on amdgpu cards, from DRM fdinfo. {gpu_id: {pid: {...}}}"""
+    out = {}
+    for pid in pids:
+        base = "/proc/%d" % pid
+        try:
+            fds = os.listdir(base + "/fd")
+        except OSError:
+            continue
+        seen = set()
+        for fd in fds:
+            try:
+                if not os.readlink(base + "/fd/" + fd).startswith("/dev/dri/"):
+                    continue
+            except OSError:
+                continue
+            info = {}
+            for line in (_read(base + "/fdinfo/" + fd, "") or "").splitlines():
+                k, _, v = line.partition(":")
+                info[k.strip()] = v.strip()
+            if info.get("drm-driver") != "amdgpu":
+                continue
+            client = (info.get("drm-pdev"), info.get("drm-client-id"))
+            if client in seen:
+                continue
+            seen.add(client)
+            gid = slot_to_id.get(info.get("drm-pdev"))
+            if gid is None:
+                continue
+            parts = info.get("drm-memory-vram", "0").split()
+            vram = int(parts[0]) * (1024 if len(parts) > 1 and parts[1] == "KiB" else 1) \
+                if parts and parts[0].isdigit() else 0
+            e = out.setdefault(gid, {}).setdefault(pid, {"vram": 0, "kind": "Graphics",
+                                                         "util": 0.0})
+            e["vram"] += vram
+    # Many processes keep the device open without allocating anything.
+    return {gid: {pid: e for pid, e in procs.items() if e["vram"] > 0}
+            for gid, procs in out.items()}
+
+
+# ---------------------------------------------------------------- power
+
+class PowerReader:
+    """Power draw per component, and for the whole system when a sensor covers it.
+
+    CPU: RAPL energy counters when readable (root-only on most distros), else the
+    socket power an AMD iGPU's driver reports, else zenpower's SVI2 rails.
+    GPUs: board power from the GPU readers. Whole system: a monitoring PSU's
+    hwmon (Corsair, NZXT, ...) or a discharging battery.
+    """
+
+    def __init__(self):
+        self.rapl = []  # (name, path, wrap)
+        for zone in sorted(glob.glob("/sys/class/powercap/intel-rapl:*")):
+            name = _read(zone + "/name")
+            path = zone + "/energy_uj"
+            if name and os.access(path, os.R_OK):
+                self.rapl.append((name, path, _num(_read(zone + "/max_energy_range_uj")) or 0))
+        self._rapl_prev = {}
+        self.psu, self.zen = [], []
+        for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            chip = _read(hw + "/name") or ""
+            inputs = sorted(glob.glob(hw + "/power*_input") + glob.glob(hw + "/power*_average"))
+            if not inputs:
+                continue
+            if "psu" in chip.lower() or chip.lower().startswith(("nzxt", "hx1", "rm1")):
+                self.psu.append((chip, hw, inputs))
+            elif chip == "zenpower":
+                self.zen = inputs
+
+    def _rapl(self, now):
+        out = {}
+        for name, path, wrap in self.rapl:
+            e = _num(_read(path))
+            if e is None:
+                continue
+            prev = self._rapl_prev.get(path)
+            self._rapl_prev[path] = (now, e)
+            if prev and now > prev[0]:
+                de = e - prev[1]
+                if de < 0:
+                    de += wrap
+                out[name] = de / 1e6 / (now - prev[0])
+        return out
+
+    def _psu_total(self):
+        """Largest power reading of a monitoring PSU ("power total" on Corsair)."""
+        best = None
+        for _chip, hw, inputs in self.psu:
+            for p in inputs:
+                v = _num(_read(p))
+                lbl = (_read(p.rsplit("_", 1)[0] + "_label") or "").lower()
+                if v is None:
+                    continue
+                w = v / 1e6
+                if "total" in lbl or "input" in lbl:
+                    return w
+                best = max(best or 0, w)
+        return best
+
+    @staticmethod
+    def _battery():
+        """Whole-system draw while a laptop runs on battery."""
+        for bat in glob.glob("/sys/class/power_supply/BAT*"):
+            if _read(bat + "/status") != "Discharging":
+                continue
+            p = _num(_read(bat + "/power_now"))
+            if p is None:
+                i, v = _num(_read(bat + "/current_now")), _num(_read(bat + "/voltage_now"))
+                p = i * v / 1e6 if i is not None and v is not None else None
+            if p:
+                return p / 1e6
+        return None
+
+    def read(self, gpus, now):
+        parts = []   # summed into the total: {"key", "name", "kind", "watts", "source", "limit"}
+        details = []  # parts of a part (CPU cores within the package); not summed
+        rapl = self._rapl(now)
+        socket = next((g["socket_power"] for g in gpus if g.get("socket_power")), None)
+        if rapl.get("package-0") is not None:
+            pkg = sum(w for n, w in rapl.items() if n.startswith("package"))
+            parts.append({"key": "cpu", "name": "CPU", "kind": "cpu", "watts": pkg,
+                          "source": "RAPL package energy", "limit": None})
+            if "core" in rapl:
+                details.append({"name": "CPU cores", "watts": rapl["core"],
+                                "source": "RAPL core energy"})
+            if "dram" in rapl:
+                details.append({"name": "Memory", "watts": rapl["dram"],
+                                "source": "RAPL DRAM energy"})
+        elif socket is not None:
+            parts.append({"key": "cpu", "name": "CPU", "kind": "cpu", "watts": socket,
+                          "source": "Socket power from the integrated GPU's driver",
+                          "limit": None})
+        elif self.zen:
+            w = sum((_num(_read(p)) or 0) for p in self.zen) / 1e6
+            parts.append({"key": "cpu", "name": "CPU", "kind": "cpu", "watts": w,
+                          "source": "zenpower core + SoC rails", "limit": None})
+        for g in gpus:
+            if g.get("integrated"):
+                continue
+            if g.get("power") is not None:
+                parts.append({"key": "gpu:" + g["id"], "name": g["name"], "kind": "gpu",
+                              "watts": g["power"], "limit": g.get("power_limit"),
+                              "source": "Board power (nvidia-smi)" if g["vendor"] == "NVIDIA"
+                              else "Board power (amdgpu)"})
+        measured = sum(p["watts"] for p in parts)
+        total, kind = self._psu_total(), "psu"
+        if total is None:
+            total, kind = self._battery(), "battery"
+        if total is None:
+            total, kind = (measured if parts else None), "sum"
+        return {"parts": parts, "details": details, "total": total, "total_kind": kind,
+                "measured": measured, "rapl_locked": not self.rapl and bool(
+                    glob.glob("/sys/class/powercap/intel-rapl:*"))}
+
 
 # ---------------------------------------------------------------- sampler
 
@@ -223,6 +490,11 @@ class Sampler:
         self.disks = list_disks()
         self.nvidia = NvidiaReader()
         self.amd = AmdReader()
+        self.nvml = Nvml()
+        self.power = PowerReader()
+        self._amd_slots = {c["slot"]: c["id"] for c in self.amd.cards}
+        self._amd_procs = {}
+        self._amd_age = 0
         self._stop = threading.Event()
         self._prev = None
         self._proc_prev = {}
@@ -305,14 +577,16 @@ class Sampler:
                     st = self._proc_static.get(pid)
                     if st is None or st["ctime"] != ctime:
                         try:
-                            cmd = " ".join(" ".join(p.cmdline()).split())
+                            argv = p.cmdline()
                         except psutil.AccessDenied:
-                            cmd = ""
+                            argv = []
+                        cmd = " ".join(" ".join(argv).split())
+                        argv0 = argv[0].replace("\\", "/").rsplit("/", 1)[-1] if argv else ""
                         try:
                             user = p.username()
                         except (psutil.AccessDenied, KeyError):
                             user = "?"
-                        st = {"ctime": ctime, "name": p.name(), "cmd": cmd,
+                        st = {"ctime": ctime, "name": p.name(), "cmd": cmd, "argv0": argv0,
                               "user": user, "ppid": p.ppid()}
                         self._proc_static[pid] = st
                     ct = p.cpu_times()
@@ -344,7 +618,7 @@ class Sampler:
             self._proc_prev[pid] = (ctime, cpu_t, io_rw)
             procs.append({
                 "pid": pid, "ppid": st["ppid"], "name": st["name"],
-                "cmd": st["cmd"], "user": st["user"], "status": status,
+                "cmd": st["cmd"], "argv0": st["argv0"], "user": st["user"], "status": status,
                 "threads": nthreads, "nice": nice, "cpu": cpu, "mem": rss,
                 "disk": disk, "start": ctime,
             })
@@ -477,6 +751,22 @@ class Sampler:
             nets[name] = entry
 
         gpus = self.nvidia.read() + self.amd.read()
+        gpu_procs = self.nvml.processes() if self.nvml.handles else {}
+        if self._amd_slots:
+            if self._amd_age <= 0:  # walking every fd is costly; refresh every 3 s
+                self._amd_age = 3
+                self._amd_procs = amd_fdinfo([p["pid"] for p in procs], self._amd_slots)
+            self._amd_age -= 1
+            gpu_procs.update(self._amd_procs)
+        per_pid = {}
+        for gid, plist in gpu_procs.items():
+            for pid, e in plist.items():
+                t = per_pid.setdefault(pid, [0, 0.0])
+                t[0] += e["vram"]
+                t[1] += e["util"]
+        for p in procs:
+            t = per_pid.get(p["pid"])
+            p["vram"], p["gpu"] = (t[0], t[1]) if t else (0, 0.0)
 
         fans = {}
         try:
@@ -484,8 +774,10 @@ class Sampler:
         except Exception:
             pass
 
+        power = self.power.read(gpus, now)
+
         data = {"t": now, "cpu": cpu, "mem": mem, "disks": disks, "nets": nets,
-                "gpus": gpus, "procs": procs, "temps": temps, "fans": fans,
+                "gpus": gpus, "power": power, "gpu_procs": gpu_procs, "procs": procs, "temps": temps, "fans": fans,
                 "cpu_static": self.cpu}
         self._prev = data
         return data

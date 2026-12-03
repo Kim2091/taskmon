@@ -8,6 +8,7 @@ LIBDIR = $(PREFIX)/lib/taskmon
 install:
 	install -Dm644 taskmon.py $(DESTDIR)$(LIBDIR)/taskmon.py
 	install -Dm644 sampler.py $(DESTDIR)$(LIBDIR)/sampler.py
+	install -Dm644 apps.py $(DESTDIR)$(LIBDIR)/apps.py
 	install -dm755 $(DESTDIR)$(PREFIX)/bin
 	printf '#!/bin/sh\nexec python3 %s/taskmon.py "$$@"\n' '$(LIBDIR)' > $(DESTDIR)$(PREFIX)/bin/taskmon
 	chmod 755 $(DESTDIR)$(PREFIX)/bin/taskmon

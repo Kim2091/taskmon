@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Task Monitor: a dark, Task Manager-style GUI over btop-style system data."""
+import getpass
 import json
 import math
 import os
@@ -15,6 +16,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from apps import AppDirectory  # noqa: E402
 from sampler import Sampler  # noqa: E402
 
 HIST = 60
@@ -129,12 +131,12 @@ class Graph(Gtk.DrawingArea):
         self.set_hexpand(True)
         self.set_draw_func(self._draw)
 
-    def add(self, style="line"):
-        self.series.append((deque(maxlen=HIST), style))
+    def add(self, style="line", color=None):
+        self.series.append((deque(maxlen=HIST), style, color))
         return self
 
     def push(self, *vals):
-        for (d, _), v in zip(self.series, vals):
+        for (d, _s, _c), v in zip(self.series, vals):
             d.append(float(v or 0))
         self.tick += 1
         self.queue_draw()
@@ -142,7 +144,7 @@ class Graph(Gtk.DrawingArea):
     def top(self):
         if self.maxval is not None:
             return self.maxval
-        m = max((max(d, default=0) for d, _ in self.series), default=0)
+        m = max((max(d, default=0) for d, _s, _c in self.series), default=0)
         return nice_ceil(max(m, self.floor))
 
     def _draw(self, _area, cr, w, h):
@@ -166,9 +168,10 @@ class Graph(Gtk.DrawingArea):
         cr.stroke()
 
         top = self.top() or 1
-        for d, style in self.series:
+        for d, style, col in self.series:
             if len(d) < 2:
                 continue
+            r, g, b = col or self.color
             off = HIST - len(d)  # fill in from the right edge
             pts = [((off + i) * step, h - min(v / top, 1.0) * (h - 1))
                    for i, v in enumerate(d)]
@@ -195,7 +198,7 @@ class Graph(Gtk.DrawingArea):
             cr.set_dash([])
 
         cr.set_line_width(1)
-        cr.set_source_rgba(r, g, b, 0.85)
+        cr.set_source_rgba(*self.color, 0.85)
         cr.rectangle(0.5, 0.5, w - 1, h - 1)
         cr.stroke()
 
@@ -603,24 +606,104 @@ class NetPage(Page):
         self.refresh_scales()
 
 
+PALETTE = [(0.18, 0.80, 0.78), (0.33, 0.58, 0.98), (0.74, 0.42, 0.96), (0.96, 0.58, 0.18),
+           (0.96, 0.42, 0.64), (0.95, 0.82, 0.28), (0.48, 0.82, 0.26), (0.96, 0.38, 0.36)]
+C_OTHER = (0.52, 0.54, 0.60)
+
+
+class StackBar(Gtk.DrawingArea):
+    """Horizontal bar split into coloured segments (GPU memory by process)."""
+
+    def __init__(self, border, height=26):
+        super().__init__()
+        self.border = border
+        self.segments = []  # (fraction, rgb, alpha)
+        self.set_size_request(-1, height)
+        self.set_hexpand(True)
+        self.set_draw_func(self._draw)
+
+    def set(self, segments):
+        self.segments = segments
+        self.queue_draw()
+
+    def _draw(self, _a, cr, w, h):
+        cr.set_source_rgb(0.071, 0.075, 0.086)
+        cr.paint()
+        x = 0.0
+        for frac, rgb, alpha in self.segments:
+            sw = max(0.0, frac) * w
+            if sw <= 0:
+                continue
+            cr.set_source_rgba(*rgb, alpha)
+            cr.rectangle(x, 0, sw, h)
+            cr.fill()
+            x += sw
+            cr.set_source_rgba(0.071, 0.075, 0.086, 1)
+            cr.rectangle(int(x), 0, 1, h)
+            cr.fill()
+        cr.set_source_rgba(*self.border, 0.9)
+        cr.set_line_width(1)
+        cr.rectangle(0.5, 0.5, w - 1, h - 1)
+        cr.stroke()
+
+
+class Swatch(Gtk.DrawingArea):
+    def __init__(self, rgb):
+        super().__init__()
+        self.rgb = rgb
+        self.set_size_request(12, 12)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_draw_func(lambda _a, cr, w, h: (cr.set_source_rgb(*self.rgb),
+                                                 cr.rectangle(0, 0, w, h), cr.fill()))
+
+
 class GpuPage(Page):
-    def __init__(self, idx, g):
+    TOP = 10
+
+    def __init__(self, idx, g, signal_cb):
         super().__init__(f"GPU {idx}", g["name"])
+        self.gid = g["id"]
+        self.signal_cb = signal_cb
         self.nv = g["vendor"] == "NVIDIA"
         self.util = Graph(C_GPU).add("line")
-        self.graph_block("Utilization", self.util, 190)
+        self.graph_block("Utilization", self.util, 150)
         self.vram = Graph(C_GPU, maxval=g["vram_total"] or 1).add("line")
-        self.graph_block("Dedicated memory usage", self.vram, 90, fmt=fmt_bytes, footer=False)
-        row = Gtk.Box(spacing=12, homogeneous=True)
+        self.graph_block("Dedicated memory usage", self.vram, 80, fmt=fmt_bytes, footer=False)
+
+        # ---- GPU memory by process
+        head = Gtk.Box(margin_top=6)
+        head.append(label("Memory by process", ["kv-section"], hexpand=True))
+        self.vsum = label("", ["caption", "num"], xalign=1.0)
+        self.vsum.set_valign(Gtk.Align.END)
+        head.append(self.vsum)
+        self.box.append(head)
+        self.vbar = StackBar(C_GPU)
+        self.box.append(self.vbar)
+        note = "Ending a process frees the GPU memory it holds."
+        if not self.nv:
+            note += "  Only your own processes are listed (amdgpu fdinfo, refreshed every 3 s)."
+        self.box.append(label(note, ["caption"], margin_top=4))
+        self.pgrid = Gtk.Grid(column_spacing=18, row_spacing=3, margin_top=6)
+        self.box.append(self.pgrid)
+        self.more = Gtk.Button(halign=Gtk.Align.START, margin_top=2)
+        self.more.add_css_class("flat")
+        self.more.connect("clicked", self._toggle_all)
+        self.box.append(self.more)
+        self.show_all = False
+        self._key = None
+        self._rows = {}
+        self._bypid = {}
+
+        row = Gtk.Box(spacing=12, homogeneous=True, margin_top=12)
         self.box.append(row)
         if self.nv:
             self.enc = Graph(C_GPU).add("line")
             self.dec = Graph(C_GPU).add("line")
-            row.append(self.graph_block("Video encode", self.enc, 70, footer=False, append=False))
-            row.append(self.graph_block("Video decode", self.dec, 70, footer=False, append=False))
+            row.append(self.graph_block("Video encode", self.enc, 60, footer=False, append=False))
+            row.append(self.graph_block("Video decode", self.dec, 60, footer=False, append=False))
         else:
             self.vcn = Graph(C_GPU).add("line")
-            row.append(self.graph_block("Video codec (VCN)", self.vcn, 70, footer=False,
+            row.append(self.graph_block("Video codec (VCN)", self.vcn, 60, footer=False,
                                         append=False))
         self.stats_area()
         self.b_util = self.big("Utilization")
@@ -639,14 +722,104 @@ class GpuPage(Page):
             self.k = {"gtt": self.kv("Shared memory (GTT)")}
         self.kv("Vendor").set_text(g["vendor"])
 
-    def update(self, g):
+    def _toggle_all(self, *_):
+        self.show_all = not self.show_all
+        self._key = None
+
+    def _clear(self):
+        child = self.pgrid.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.pgrid.remove(child)
+            child = nxt
+
+    def _send(self, pid, sig):
+        proc = self._bypid.get(pid) or {"pid": pid, "name": f"PID {pid}", "user": "?"}
+        self.signal_cb(proc, sig)
+
+    def _build(self, shown):
+        self._clear()
+        self._rows = {}
+        for col, text in enumerate(("", "Process", "PID", "Type", "GPU", "Memory", "Share")):
+            self.pgrid.attach(label(text, ["caption"], xalign=1.0 if col >= 4 else 0.0),
+                              col, 0, 1, 1)
+        for r, (pid, e, rgb) in enumerate(shown, start=1):
+            proc = self._bypid.get(pid)
+            name = ProcItem.name_for(proc) if proc else f"PID {pid}"
+            namebox = Gtk.Box(spacing=6)
+            icon = Gtk.Image(pixel_size=16)
+            gicon = app_gicon(ProcItem.app_for(proc)) if proc else None
+            if gicon:
+                icon.set_from_gicon(gicon)
+            else:
+                icon.set_from_icon_name("application-x-executable-symbolic")
+                icon.add_css_class("dim-icon")
+            namebox.append(icon)
+            namebox.append(label(name, ellipsize=Pango.EllipsizeMode.END, max_width_chars=34))
+            if proc:
+                namebox.set_tooltip_text(proc["cmd"] or proc["name"])
+            gpu = label("", ["num"], xalign=1.0)
+            mem = label("", ["num"], xalign=1.0)
+            share = label("", ["num", "caption"], xalign=1.0)
+            end = Gtk.Button(label="End task")
+            end.add_css_class("flat")
+            end.connect("clicked", lambda *_a, p=pid: self._send(p, signal.SIGTERM))
+            kill = Gtk.Button(label="Kill")
+            kill.add_css_class("flat")
+            kill.add_css_class("error")
+            kill.connect("clicked", lambda *_a, p=pid: self._send(p, signal.SIGKILL))
+            btns = Gtk.Box(spacing=2)
+            btns.append(end)
+            btns.append(kill)
+            cells = (Swatch(rgb), namebox, label(str(pid), ["num"], xalign=1.0),
+                     label(e["kind"], ["caption"]), gpu, mem, share, btns)
+            for col, w in enumerate(cells):
+                w.set_valign(Gtk.Align.CENTER)
+                self.pgrid.attach(w, col, r, 1, 1)
+            self._rows[pid] = (gpu, mem, share)
+
+    def update(self, g, d):
         self.util.push(g["util"])
         self.vram.maxval = g["vram_total"] or 1
         self.vram.push(g["vram_used"])
+
+        # ---- memory by process
+        self._bypid = d["_bypid"]
+        procs = sorted(d["gpu_procs"].get(self.gid, {}).items(),
+                       key=lambda kv: (-kv[1]["vram"], kv[0]))
+        total = g["vram_total"] or 1
+        listed = sum(e["vram"] for _, e in procs)
+        unattributed = max(0, g["vram_used"] - listed)
+        colored = [(pid, e, PALETTE[i] if i < len(PALETTE) else C_OTHER)
+                   for i, (pid, e) in enumerate(procs)]
+        segs = [(e["vram"] / total, rgb, 0.85) for _pid, e, rgb in colored]
+        segs.append((unattributed / total, C_OTHER, 0.35))
+        self.vbar.set(segs)
+        self.vsum.set_text(f"{fmt_bytes(g['vram_used'])} of {fmt_bytes(g['vram_total'])} used  ·  "
+                           f"{fmt_bytes(unattributed)} held by the driver or unlisted processes")
+        shown = colored if self.show_all else colored[:self.TOP]
+        key = tuple(pid for pid, _e, _c in shown)
+        if key != self._key:
+            self._key = key
+            self._build(shown)
+        for pid, e, _rgb in shown:
+            gpu, mem, share = self._rows[pid]
+            gpu.set_text(fmt_pct(e["util"]) if self.nv else "")
+            mem.set_text(fmt_bytes(e["vram"]))
+            share.set_text(f"{e['vram'] / total * 100:.1f}%")
+        self.more.set_visible(len(colored) > self.TOP)
+        self.more.set_label("Show fewer" if self.show_all else f"Show all {len(colored)} processes")
+        if not procs:
+            self._clear()
+            self._key = ()
+            self.pgrid.attach(label("No processes are using this GPU's memory.", ["caption"]),
+                              0, 0, 1, 1)
+
         self.b_util.set_text(fmt_num(g["util"], "%"))
         self.b_vram.set_text(f"{fmt_bytes(g['vram_used'])} / {fmt_bytes(g['vram_total'])}")
         self.b_temp.set_text(fmt_temp(g["temp"]))
-        self.b_power.set_text(fmt_num(g["power"], " W", 1))
+        self.b_power.set_text("In CPU package" if g.get("integrated")
+                              else fmt_num(g["power"], " W", 1))
         self.b_clock.set_text(fmt_num(g["clock"], " MHz"))
         if self.nv:
             self.enc.push(g["enc"])
@@ -749,6 +922,141 @@ class SensorsPage(Page):
         self.refresh_scales()
 
 
+C_POWER = (0.98, 0.80, 0.26)
+GPU_COLORS = [C_GPU, (0.48, 0.82, 0.26), (0.96, 0.42, 0.64), (0.96, 0.58, 0.18)]
+
+
+def fmt_watts(w):
+    if w is None:
+        return "—"
+    return f"{w:.1f} W" if w < 10 else f"{w:.0f} W"
+
+
+TOTAL_NOTES = {
+    "psu": "Total is measured by the power supply: everything inside the PC, "
+           "before the supply's own losses.",
+    "battery": "Total is the battery's discharge rate: the whole laptop, screen included.",
+    "sum": "Total adds up the CPU and graphics cards. Nothing on this PC measures the rest "
+           "(motherboard, memory, drives, fans) or the power supply's own losses, so the "
+           "draw at the wall is higher. A power supply with monitoring (Corsair HXi/RMi, "
+           "NZXT) is picked up automatically.",
+}
+
+
+class PowerPage(Page):
+    def __init__(self):
+        super().__init__("Power", "")
+        self.graph = Graph(C_POWER, maxval=None, floor=50)
+        self.graph_block("Power draw  ·  filled line is the total", self.graph, 230,
+                         fmt=lambda t: f"{t:.0f} W")
+        self.bar = StackBar(C_POWER)
+        self.bar.set_margin_top(4)
+        self.box.append(self.bar)
+        self.grid = Gtk.Grid(column_spacing=18, row_spacing=4, margin_top=8)
+        self.box.append(self.grid)
+        self.note = label("", ["caption"], wrap=True, margin_top=6)
+        self.note.set_max_width_chars(110)
+        self.box.append(self.note)
+        self.rapl_note = label(
+            "Finer CPU detail (cores alone, memory) comes from the kernel's RAPL counters, "
+            "which only root can read here. Run as root, or give your user read access to "
+            "/sys/class/powercap/intel-rapl:*/energy_uj, to see it.",
+            ["caption"], wrap=True, margin_top=2)
+        self.rapl_note.set_max_width_chars(110)
+        self.box.append(self.rapl_note)
+
+        self.stats_area(cols=4)
+        self.b_total = self.big("Total")
+        self.b_avg = self.big("Average")
+        self.b_peak = self.big("Peak")
+        self.b_energy = self.big("Energy used")
+        self.keys = None
+        self.rows = {}
+        self.colors = {}
+        self.last_t = None
+        self.energy = 0.0  # Wh since the app started
+        self.peak = 0.0
+        self.sum_w = 0.0
+        self.n = 0
+
+    def _build(self, p):
+        child = self.grid.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.grid.remove(child)
+            child = nxt
+        self.rows, self.colors = {}, {}
+        self.graph.series = []
+        self.graph.add("line")  # total, in the page colour
+        for col, text in enumerate(("", "Component", "Now", "Share", "Limit", "Measured by")):
+            self.grid.attach(label(text, ["caption"], xalign=1.0 if 2 <= col <= 4 else 0.0),
+                             col, 0, 1, 1)
+        ngpu = 0
+        rows = [(x, True) for x in p["parts"]] + [(x, False) for x in p["details"]]
+        for r, (part, summed) in enumerate(rows, start=1):
+            if part.get("kind") == "cpu":
+                rgb = C_CPU
+            elif part.get("kind") == "gpu":
+                rgb = GPU_COLORS[ngpu % len(GPU_COLORS)]
+                ngpu += 1
+            else:
+                rgb = C_OTHER
+            name = part["name"] if summed else "    " + part["name"]
+            cells = [Swatch(rgb) if summed else label(""),
+                     label(name, ["kv-key"] if not summed else []),
+                     label("", ["num"], xalign=1.0), label("", ["num", "caption"], xalign=1.0),
+                     label("", ["num", "caption"], xalign=1.0),
+                     label(part["source"], ["caption"], ellipsize=Pango.EllipsizeMode.END)]
+            for c, w in enumerate(cells):
+                w.set_valign(Gtk.Align.CENTER)
+                self.grid.attach(w, c, r, 1, 1)
+            key = part.get("key") or "detail:" + part["name"]
+            self.rows[key] = cells
+            if summed:
+                self.colors[key] = rgb
+                self.graph.add("plain", rgb)
+
+    def update(self, d):
+        p = d["power"]
+        keys = tuple(x["key"] for x in p["parts"]) + tuple(x["name"] for x in p["details"])
+        if keys != self.keys:
+            self.keys = keys
+            self._build(p)
+        total = p["total"]
+        self.graph.push(total, *(x["watts"] for x in p["parts"]))
+        base = total or 1
+        segs = [(x["watts"] / base, self.colors[x["key"]], 0.85) for x in p["parts"]]
+        if p["total_kind"] != "sum" and total:
+            segs.append((max(0.0, total - p["measured"]) / base, C_OTHER, 0.35))
+        self.bar.set(segs)
+        for x in p["parts"]:
+            cells = self.rows[x["key"]]
+            cells[2].set_text(fmt_watts(x["watts"]))
+            cells[3].set_text(f"{x['watts'] / base * 100:.0f}%" if total else "")
+            cells[4].set_text(fmt_watts(x["limit"]) if x["limit"] else "")
+        for x in p["details"]:
+            self.rows["detail:" + x["name"]][2].set_text(fmt_watts(x["watts"]))
+
+        self.device.set_text({"psu": "Measured at the power supply",
+                              "battery": "Measured at the battery",
+                              "sum": "CPU + graphics cards"}[p["total_kind"]])
+        self.note.set_text(TOTAL_NOTES[p["total_kind"]])
+        self.rapl_note.set_visible(p["rapl_locked"])
+        if total is not None:
+            if self.last_t is not None:
+                self.energy += total * (d["t"] - self.last_t) / 3600
+            self.last_t = d["t"]
+            self.peak = max(self.peak, total)
+            self.sum_w += total
+            self.n += 1
+        self.b_total.set_text(fmt_watts(total))
+        self.b_avg.set_text(fmt_watts(self.sum_w / self.n) if self.n else "—")
+        self.b_peak.set_text(fmt_watts(self.peak) if self.n else "—")
+        self.b_energy.set_text(f"{self.energy:.1f} Wh" if self.energy < 1000
+                               else f"{self.energy / 1000:.2f} kWh")
+        self.refresh_scales()
+
+
 class SideRow(Gtk.ListBoxRow):
     def __init__(self, key, order, title, color, maxval=100.0, floor=1.0, nseries=1):
         super().__init__()
@@ -778,8 +1086,9 @@ class SideRow(Gtk.ListBoxRow):
 
 
 class PerfView(Gtk.Box):
-    def __init__(self):
+    def __init__(self, signal_cb):
         super().__init__()
+        self.signal_cb = signal_cb
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.BROWSE)
         self.listbox.add_css_class("navigation-sidebar")
         self.listbox.set_sort_func(lambda a, b: a.order - b.order)
@@ -810,6 +1119,7 @@ class PerfView(Gtk.Box):
 
     def update(self, d):
         c, m = d["cpu"], d["mem"]
+        d["_bypid"] = {p["pid"]: p for p in d["procs"]}
         row, page = self.ensure("cpu", 0, "CPU", C_CPU, lambda: CpuPage(d["cpu_static"]))
         row.set(f"{c['total']:.0f}%  {fmt_ghz(c['freq'])}",
                 fmt_temp(c["temp"]) if c["temp"] else "", c["total"])
@@ -842,10 +1152,23 @@ class PerfView(Gtk.Box):
 
         for i, g in enumerate(d["gpus"]):
             row, page = self.ensure("gpu:" + g["id"], 200 + i, f"GPU {i}", C_GPU,
-                                    lambda i=i, g=g: GpuPage(i, g))
-            row.set(g["name"], f"{fmt_num(g['util'], '%')}  ({fmt_temp(g['temp'])})",
-                    g["util"])
-            page.update(g)
+                                    lambda i=i, g=g: GpuPage(i, g, self.signal_cb))
+            gib = 1024 ** 3
+            row.set(g["name"], f"{fmt_num(g['util'], '%')}  ·  "
+                    f"{g['vram_used'] / gib:.1f}/{g['vram_total'] / gib:.1f} GB  ·  "
+                    f"{fmt_temp(g['temp'])}", g["util"])
+            page.update(g, d)
+
+        pw = d["power"]
+        if pw["total"] is not None:
+            row, page = self.ensure("power", 250, "Power", C_POWER, PowerPage,
+                                    maxval=None, floor=50)
+            page.update(d)
+            row.set(f"{fmt_watts(pw['total'])}"
+                    + ("" if pw["total_kind"] != "sum" else "  (CPU + GPU)"),
+                    "  ·  ".join(f"{'CPU' if x['kind'] == 'cpu' else 'GPU'} "
+                                 f"{fmt_watts(x['watts'])}" for x in pw["parts"]),
+                    pw["total"])
 
         row, page = self.ensure("sensors", 300, "Sensors", C_SENS, SensorsPage)
         page.update(d)
@@ -855,10 +1178,54 @@ class PerfView(Gtk.Box):
 
 # ---------------------------------------------------------------- processes
 
+APPS = AppDirectory()
+ME = getpass.getuser()
+MB = 1024 * 1024
+
+# Only states worth noticing get a word; sleeping/idle processes are normal.
+STATUS_TEXT = {"running": "Running", "stopped": "Suspended", "tracing-stop": "Paused (debugger)",
+               "disk-sleep": "Waiting for disk", "zombie": "Exited (zombie)", "dead": "Exited"}
+
+SECTIONS = ("Apps", "Background processes", "System processes")
+
+
+def fmt_pct(v):
+    if not v or v < 0.05:
+        return "0%"
+    return f"{v:.1f}%" if v < 10 else f"{v:.0f}%"
+
+
+def fmt_mbps(v):
+    if v is None:
+        return ""
+    if v < 0.05 * MB:
+        return "0 MB/s"
+    return f"{v / MB:.1f} MB/s"
+
+
+_icon_cache = {}
+
+
+def app_gicon(app):
+    """Gio.Icon for a desktop entry's Icon= value, or None if it can't be shown."""
+    name = app.get("icon") if app else None
+    if not name:
+        return None
+    if name not in _icon_cache:
+        icon = None
+        if os.path.isabs(name):
+            if os.path.exists(name):
+                icon = Gio.FileIcon.new(Gio.File.new_for_path(name))
+        elif Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).has_icon(name):
+            icon = Gio.ThemedIcon.new(name)
+        _icon_cache[name] = icon
+    return _icon_cache[name]
+
+
 class ProcItem(GObject.Object):
     __gsignals__ = {"updated": (GObject.SignalFlags.RUN_FIRST, None, ())}
 
-    def __init__(self, d):
+    def __init__(self, d, section=None):
         super().__init__()
         self.d = d
         self.agg = d          # own values, or subtree totals in tree view
@@ -866,6 +1233,61 @@ class ProcItem(GObject.Object):
         self.ndesc = 0        # all descendants (tree view)
         self.children = Gio.ListStore(item_type=ProcItem)
         self.container = None  # the ListStore this item currently sits in
+        self.section = section  # set for the Apps / Background / System header rows
+        self.synthetic = section is not None  # header and app-group rows aren't processes
+        self.parent = None
+        self.group = None      # app group row this top-level process is folded into
+        self.top = self
+        self.sec = 1
+        self._gicon = False
+        if section is None:
+            self.app = self.app_for(d)
+            self.display = self.app["name"] if self.app else d["name"]
+            self.kernel = not d["cmd"] and (d["ppid"] == 2 or d["pid"] == 2)
+        else:
+            self.app = None
+            self.display = SECTIONS[section]
+            self.kernel = False
+        self.title = self.display  # may become "Fallout 4 · gamescope-wl" for wrappers
+
+    @staticmethod
+    def app_for(proc):
+        if AppDirectory.is_wine_app(proc):
+            hit = APPS.lookup_steam(proc["pid"])
+            if hit:
+                return hit
+        return APPS.lookup(proc)
+
+    @staticmethod
+    def name_for(proc):
+        app = ProcItem.app_for(proc)
+        return app["name"] if app else proc["name"]
+
+    @classmethod
+    def make_group(cls, sec, title, members):
+        first = members[0]
+        g = cls(dict(first.d, pid=-100 - id(first) % 10**9, ppid=-1, cmd="", status="",
+                     name=title))
+        g.synthetic = True
+        g.app = first.app
+        g.display = g.title = title
+        g.kernel = first.kernel
+        g.sec = sec
+        g._gicon = first.gicon()
+        return g
+
+    def is_app(self):
+        d = self.d
+        if self.synthetic or d["user"] != ME:
+            return False
+        if self.app and self.app["visible"]:
+            return True
+        return AppDirectory.is_wine_app(d) and d.get("vram", 0) > 0
+
+    def gicon(self):
+        if self._gicon is False:
+            self._gicon = app_gicon(self.app)
+        return self._gicon
 
 
 def _heat(v, steps):
@@ -878,27 +1300,43 @@ def _heat(v, steps):
     return lvl
 
 
-MB = 1024 * 1024
-# Columns marked "agg" sort by subtree totals in tree view, and a collapsed
-# parent shows those totals (like Task Manager's grouped apps).
+def _hdr(it, text):
+    return "" if it.synthetic else text
+
+
+GB = 1024 * MB
 COLUMNS = [
-    # title, text, sort key, xalign, fixed width (None = expand), heat, agg
-    ("Name", lambda d: d["name"], lambda d: d["name"].lower(), 0.0, 260, None, False),
-    ("PID", lambda d: str(d["pid"]), lambda d: d["pid"], 1.0, 80, None, False),
-    ("User", lambda d: d["user"], lambda d: d["user"], 0.0, 110, None, False),
-    ("Status", lambda d: d["status"].capitalize(), lambda d: d["status"], 0.0, 90, None, False),
-    ("CPU", lambda d: f"{d['cpu']:.1f}%", lambda d: d["cpu"], 1.0, 80,
-     lambda d: _heat(d["cpu"], (0.05, 2, 8, 20, 45)), True),
-    ("Memory", lambda d: fmt_bytes(d["mem"]), lambda d: d["mem"], 1.0, 100,
-     lambda d: _heat(d["mem"], (50 * MB, 300 * MB, 1000 * MB, 3000 * MB, 8000 * MB)), True),
-    ("Disk", lambda d: "—" if d["disk"] is None else fmt_rate(d["disk"]),
-     lambda d: d["disk"] or 0, 1.0, 100,
-     lambda d: _heat(d["disk"], (1, 0.5 * MB, 5 * MB, 30 * MB, 150 * MB)), True),
-    ("Threads", lambda d: str(d["threads"]), lambda d: d["threads"], 1.0, 75, None, True),
-    ("Nice", lambda d: str(d["nice"]), lambda d: d["nice"], 1.0, 55, None, False),
-    ("Command", lambda d: d["cmd"] or f"[{d['name']}]", lambda d: d["cmd"], 0.0, None, None,
+    # key, title, text(item, d), sort key(item, d), xalign, width (None = fill),
+    # heat(d), sums over a group when collapsed, shown by default
+    ("name", "Name", lambda it, d: it.title, lambda it, d: it.title.lower(),
+     0.0, 280, None, False, True),
+    ("status", "Status", lambda it, d: STATUS_TEXT.get(d["status"], ""),
+     lambda it, d: STATUS_TEXT.get(d["status"], ""), 0.0, 115, None, False, True),
+    ("cpu", "CPU", lambda it, d: fmt_pct(d["cpu"]), lambda it, d: d["cpu"], 1.0, 75,
+     lambda d: _heat(d["cpu"], (0.05, 2, 8, 20, 45)), True, True),
+    ("mem", "Memory", lambda it, d: fmt_bytes(d["mem"]) if d["mem"] else "",
+     lambda it, d: d["mem"], 1.0, 100,
+     lambda d: _heat(d["mem"], (50 * MB, 300 * MB, GB, 3 * GB, 8 * GB)), True, True),
+    ("disk", "Disk", lambda it, d: fmt_mbps(d["disk"]), lambda it, d: d["disk"] or 0, 1.0, 110,
+     lambda d: _heat(d["disk"], (0.05 * MB, 0.5 * MB, 5 * MB, 30 * MB, 150 * MB)), True, True),
+    ("gpu", "GPU", lambda it, d: fmt_pct(d["gpu"]) if (d["gpu"] or d["vram"]) else "",
+     lambda it, d: d["gpu"], 1.0, 80,
+     lambda d: _heat(d["gpu"], (0.5, 5, 20, 50, 80)), True, True),
+    ("vram", "GPU memory", lambda it, d: fmt_bytes(d["vram"]) if d["vram"] else "",
+     lambda it, d: d["vram"], 1.0, 135,
+     lambda d: _heat(d["vram"], (50 * MB, 300 * MB, GB, 3 * GB, 8 * GB)), True, True),
+    ("pid", "PID", lambda it, d: _hdr(it, str(d["pid"])), lambda it, d: d["pid"],
+     1.0, 95, None, False, False),
+    ("user", "User", lambda it, d: d["user"], lambda it, d: d["user"], 0.0, 110, None, False,
      False),
+    ("threads", "Threads", lambda it, d: str(d["threads"]), lambda it, d: d["threads"],
+     1.0, 75, None, True, False),
+    ("nice", "Nice", lambda it, d: _hdr(it, str(d["nice"])), lambda it, d: d["nice"],
+     1.0, 55, None, False, False),
+    ("cmd", "Command", lambda it, d: _hdr(it, d["cmd"] or "[kernel thread]"),
+     lambda it, d: d["cmd"], 0.0, None, None, False, False),
 ]
+AGG_KEYS = ("cpu", "mem", "disk", "gpu", "vram", "threads")
 
 
 def _ordering(a, b):
@@ -914,15 +1352,24 @@ def _row_item(obj):
 
 
 class ProcessView(Gtk.Box):
+    # Service managers whose children are shown as top-level groups instead
+    # of all being nested under one row.
+    TRANSPARENT = {"systemd", "init"}
+
     def __init__(self, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.win = win
         self.items = {}
         self.tree_mode = True
+        self.search_mode = False
         self._scroll_top = True
         self.root = Gio.ListStore(item_type=ProcItem)
+        self.sections = [ProcItem(self._section_dict(i), section=i) for i in range(len(SECTIONS))]
+        self.groups = {}  # (section, title) -> app group row
+        self._section_rows = []  # (row, handler id) watching section expand state
+        self.section_open = list(settings.get("sections_expanded", [True, True, False]))
 
-        top = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8, margin_start=12,
+        top = Gtk.Box(spacing=8, margin_top=8, margin_bottom=8, margin_start=12,
                       margin_end=12)
         self.search = Gtk.SearchEntry(placeholder_text="Filter by name, command, user or PID")
         self.search.set_size_request(340, -1)
@@ -937,6 +1384,10 @@ class ProcessView(Gtk.Box):
         top.append(self.expand_btn)
         self.summary = label("", ["summary", "num"], hexpand=True, xalign=1.0)
         top.append(self.summary)
+        self.cols_btn = Gtk.MenuButton(icon_name="view-more-symbolic",
+                                       tooltip_text="Choose columns")
+        self.cols_btn.add_css_class("flat")
+        top.append(self.cols_btn)
         self.append(top)
 
         self.cv = Gtk.ColumnView(show_column_separators=True, reorderable=True)
@@ -953,21 +1404,31 @@ class ProcessView(Gtk.Box):
                                                     self._rebuild()))
         self.expand_btn.connect("clicked", lambda *_: self._collapse_all())
 
+        shown = dict(settings.get("columns", {}))
+        actions = Gio.SimpleActionGroup()
+        menu = Gio.Menu()
         self.columns = {}
-        for title, text_fn, key_fn, xalign, width, heat_fn, agg in COLUMNS:
+        for key, title, text_fn, key_fn, xalign, width, heat_fn, agg, default in COLUMNS:
             col = Gtk.ColumnViewColumn(
-                title=title, factory=self._factory(text_fn, xalign, heat_fn, agg,
-                                                   tree=(title == "Name")))
+                title=title, factory=self._factory(key, text_fn, xalign, heat_fn, agg))
             col.set_resizable(True)
             if width:
                 col.set_fixed_width(width)
-            else:
+            if key in ("name", "cmd"):
                 col.set_expand(True)
             col.set_sorter(Gtk.CustomSorter.new(self._make_cmp(key_fn, agg), None))
+            col.set_visible(key == "name" or shown.get(key, default))
             self.cv.append_column(col)
-            self.columns[title] = col
-        self.cv.sort_by_column(self.columns["CPU"], Gtk.SortType.DESCENDING)
-        self._install_tree_model()
+            self.columns[key] = col
+            if key != "name":
+                act = Gio.SimpleAction.new_stateful(
+                    "col-" + key, None, GLib.Variant.new_boolean(col.get_visible()))
+                act.connect("change-state", self._toggle_column, key)
+                actions.add_action(act)
+                menu.append(title, "proc.col-" + key)
+        self.insert_action_group("proc", actions)
+        self.cols_btn.set_menu_model(menu)
+        self.cv.sort_by_column(self.columns["cpu"], Gtk.SortType.DESCENDING)
 
         sc = Gtk.ScrolledWindow(vexpand=True)
         sc.set_child(self.cv)
@@ -996,38 +1457,86 @@ class ProcessView(Gtk.Box):
         for w in (self.sig_btn, self.kill_btn, self.end_btn):
             bottom.append(w)
         self.append(bottom)
+        self._rebuild()
         self._sel_changed()
+
+    def _toggle_column(self, act, value, key):
+        act.set_state(value)
+        self.columns[key].set_visible(value.get_boolean())
+        cols = dict(settings.get("columns", {}))
+        cols[key] = value.get_boolean()
+        settings.set("columns", cols)
+
+    @staticmethod
+    def _section_dict(i):
+        return {"pid": -1 - i, "ppid": -1, "name": SECTIONS[i], "cmd": "", "argv0": "",
+                "user": "", "status": "", "threads": 0, "nice": 0, "cpu": 0.0, "mem": 0,
+                "disk": 0, "gpu": 0.0, "vram": 0, "start": 0}
 
     # ------------------------------------------------------------ models
 
-    def _tree_active(self):
+    def _install_tree_model(self):
         # Searching shows a flat list of matches; a tree with hidden parents
         # would leave matches stranded under rows that are filtered out.
-        return self.tree_btn.get_active() and not self.search.get_text().strip()
+        self.search_mode = bool(self.search.get_text().strip())
+        self.tree_mode = self.tree_btn.get_active() and not self.search_mode
+        self.expand_btn.set_visible(self.tree_mode)
 
-    def _install_tree_model(self):
-        tree = self._tree_active()
-        self.tree_mode = tree
-        self.expand_btn.set_visible(tree)
-        tlm = Gtk.TreeListModel.new(self.root, False, False,
-                                    (lambda it: it.children) if tree else (lambda it: None))
-        self.smodel.set_model(tlm)
+        def children(it):
+            if self.search_mode:
+                return None
+            if it.section is not None or self.tree_mode:
+                return it.children
+            return None
+
+        self.smodel.set_model(Gtk.TreeListModel.new(self.root, False, False, children))
 
     def _rebuild(self):
-        """Re-place every item for the current mode (tree or flat)."""
+        """Re-place every item for the current mode (sections, tree, flat, search)."""
+        # Discarded rows report themselves collapsed; that isn't the user's choice.
+        for row, hid in self._section_rows:
+            row.disconnect(hid)
+        self._section_rows = []
         self.smodel.set_model(None)
         self.root.remove_all()
+        for s in self.sections:
+            s.children.remove_all()
         for it in self.items.values():
             it.children.remove_all()
             it.container = None
+        for g in self.groups.values():
+            g.children.remove_all()
+        self.groups = {}
         self._install_tree_model()
+        if not self.search_mode:
+            self.root.splice(0, 0, self.sections)
         if self.items:
-            self._place(list(self.items.values()))
+            self._structure()
+            self._aggregate()
+            self._place(list(self.groups.values()) + list(self.items.values()))
             self._resort()
+        self._expand_sections()
         self._scroll_top = True
 
+    def _expand_sections(self):
+        if self.search_mode:
+            return
+        tlm = self.smodel.get_model()
+        for i in range(self.root.get_n_items()):
+            row = tlm.get_child_row(i)
+            if row is None:
+                continue
+            sec = row.get_item().section
+            row.set_expanded(self.section_open[sec])
+            self._section_rows.append(
+                (row, row.connect("notify::expanded", self._section_toggled, sec)))
+
+    def _section_toggled(self, row, _pspec, sec):
+        self.section_open[sec] = row.get_expanded()
+        settings.set("sections_expanded", self.section_open)
+
     def _search_changed(self, *_):
-        if self._tree_active() != self.tree_mode:
+        if bool(self.search.get_text().strip()) != self.search_mode:
             self._rebuild()
         self.filter.changed(Gtk.FilterChange.DIFFERENT)
 
@@ -1037,28 +1546,89 @@ class ProcessView(Gtk.Box):
             return
         for i in range(model.get_n_items() - 1, -1, -1):
             row = model.get_item(i)
-            if row and row.get_depth() == 0 and row.get_expanded():
+            if row and row.get_depth() >= 1 and row.get_expanded():
                 row.set_expanded(False)
 
-    # Service managers whose children are shown as top-level groups instead
-    # of all being nested under one row.
-    TRANSPARENT = {"systemd", "init"}
+    def _structure(self):
+        """Work out each process's tree parent, top-level group and section."""
+        items = list(self.items.values())
+        bypid = {it.d["pid"]: it for it in items}
+        for it in items:
+            p = bypid.get(it.d["ppid"])
+            if p is None or p is it or p.d["name"] in self.TRANSPARENT:
+                p = None
+            it.parent = p
+        app_groups = set()
+        for it in items:
+            top, n = it, 0
+            while top.parent is not None and n < 64:
+                top = top.parent
+                n += 1
+            it.top = top
+            if it.is_app():
+                app_groups.add(id(top))
+        for it in items:
+            t = it.top
+            if id(t) in app_groups:
+                it.sec = 0
+            elif t.kernel or t.d["user"] != ME:
+                it.sec = 2
+            else:
+                it.sec = 1
 
-    def _parent_of(self, it, bypid):
-        if not self.tree_mode:
-            return None
-        parent = bypid.get(it.d["ppid"])
-        if parent is None or parent is it or parent.d["name"] in self.TRANSPARENT:
-            return None
-        return parent
+        # A launcher wrapper (gamescope, a shell script) that holds an app is
+        # labelled by that app: "Fallout 4 · gamescope-wl".
+        best = {}
+        for it in items:
+            if it.is_app() and it.top is not it:
+                cur = best.get(id(it.top))
+                if cur is None or (it.d["vram"], it.d["mem"]) > (cur.d["vram"], cur.d["mem"]):
+                    best[id(it.top)] = it
+        for it in items:
+            app = best.get(id(it)) if it.parent is None and not it.is_app() else None
+            it.title = f"{app.display}  ·  {it.display}" if app else it.display
+            if app and it.app is None:
+                it._gicon = app.gicon()
+
+        # Several top-level processes of the same app fold into one row, like
+        # Task Manager's "Dolphin (9)".
+        wanted = {}
+        if self.tree_mode:
+            for it in items:
+                if it.parent is None and it.sec != 2:
+                    wanted.setdefault((it.sec, it.title), []).append(it)
+        for it in items:
+            it.group = None
+        live = {}
+        for key, members in wanted.items():
+            if len(members) < 2:
+                continue
+            g = self.groups.get(key) or ProcItem.make_group(key[0], key[1], members)
+            live[key] = g
+            for m in members:
+                m.group = g
+            g.members = members
+        for key, g in self.groups.items():
+            if key not in live and g.container is not None:
+                ok, pos = g.container.find(g)
+                if ok:
+                    g.container.remove(pos)
+                g.container = None
+        self.groups = live
+
+    def _target(self, it):
+        if self.search_mode:
+            return self.root
+        if self.tree_mode and it.parent is not None:
+            return it.parent.children
+        if self.tree_mode and it.group is not None:
+            return it.group.children
+        return self.sections[it.sec].children
 
     def _place(self, items):
-        """Move each item into its parent's child store (tree) or the root (flat)."""
-        bypid = {it.d["pid"]: it for it in self.items.values()}
         moves = {}
         for it in items:
-            parent = self._parent_of(it, bypid)
-            target = parent.children if parent else self.root
+            target = self._target(it)
             if it.container is not target:
                 if it.container is not None:
                     ok, pos = it.container.find(it)
@@ -1070,49 +1640,75 @@ class ProcessView(Gtk.Box):
             target.splice(target.get_n_items(), 0, lst)
 
     def _aggregate(self):
-        bypid = {it.d["pid"]: it for it in self.items.values()}
+        items = list(self.items.values())
         kids = {}
-        for it in self.items.values():
-            parent = self._parent_of(it, bypid)
-            if parent is not None:
-                kids.setdefault(parent.d["pid"], []).append(it)
+        for it in items:
+            if it.parent is not None:
+                kids.setdefault(id(it.parent), []).append(it)
         done = {}
 
         def walk(it, depth=0):
-            key = id(it)
-            if key in done:
-                return done[key]
+            if id(it) in done:
+                return done[id(it)]
             d = it.d
-            cpu, mem, disk, thr, n = d["cpu"], d["mem"], d["disk"] or 0, d["threads"], 0
-            direct = [c for c in kids.get(d["pid"], []) if c is not it] if depth < 64 else []
+            tot = {k: (d[k] or 0) for k in AGG_KEYS}
+            n = 0
+            direct = kids.get(id(it), []) if depth < 64 else []
             for c in direct:
-                ccpu, cmem, cdisk, cthr, cn = walk(c, depth + 1)
-                cpu += ccpu
-                mem += cmem
-                disk += cdisk
-                thr += cthr
+                ctot, cn = walk(c, depth + 1)
+                for k in AGG_KEYS:
+                    tot[k] += ctot[k]
                 n += cn + 1
             it.nkids = len(direct)
             it.ndesc = n
-            r = (cpu, mem, disk, thr, n)
-            done[key] = r
-            return r
+            done[id(it)] = (tot, n)
+            return tot, n
 
-        for it in self.items.values():
+        for it in items:
             if self.tree_mode:
-                cpu, mem, disk, thr, _n = walk(it)
-                it.agg = dict(it.d, cpu=cpu, mem=mem, threads=thr,
-                              disk=disk if (it.d["disk"] is not None or disk) else None)
+                tot, _n = walk(it)
+                it.agg = dict(it.d, **tot)
+                if it.d["disk"] is None and not tot["disk"]:
+                    it.agg["disk"] = None
             else:
                 it.agg = it.d
                 it.nkids = it.ndesc = 0
+        for g in self.groups.values():
+            tot = {k: 0 for k in AGG_KEYS}
+            n = 0
+            for m in g.members:
+                for k in AGG_KEYS:
+                    tot[k] += m.agg[k] or 0
+                n += m.ndesc + 1
+            g.d = dict(g.d, **tot)
+            g.agg = g.d
+            g.nkids = len(g.members)
+            g.ndesc = n
+        sums = [{k: 0 for k in AGG_KEYS} for _ in self.sections]
+        counts = [0] * len(self.sections)
+        for it in items:
+            counts[it.sec] += 1
+            for k in AGG_KEYS:
+                sums[it.sec][k] += it.d[k] or 0
+        for s, tot, n in zip(self.sections, sums, counts):
+            s.d = dict(self._section_dict(s.section), **tot)
+            s.agg = s.d
+            s.ndesc = n
 
     def _make_cmp(self, key_fn, agg):
         def cmp(a, b, _u):
             a, b = _row_item(a), _row_item(b)
+            if a.section is not None and b.section is not None:
+                # Sections stay in a fixed order whichever way the column sorts.
+                order = _ordering(a.section, b.section)
+                desc = self.cv.get_sorter().get_primary_sort_order() == Gtk.SortType.DESCENDING
+                if desc and order != Gtk.Ordering.EQUAL:
+                    order = (Gtk.Ordering.LARGER if order == Gtk.Ordering.SMALLER
+                             else Gtk.Ordering.SMALLER)
+                return order
             da = a.agg if agg else a.d
             db = b.agg if agg else b.d
-            return _ordering((key_fn(da), a.d["pid"]), (key_fn(db), b.d["pid"]))
+            return _ordering((key_fn(a, da), a.d["pid"]), (key_fn(b, db), b.d["pid"]))
         return cmp
 
     def _resort(self):
@@ -1121,77 +1717,120 @@ class ProcessView(Gtk.Box):
             col.get_sorter().changed(Gtk.SorterChange.DIFFERENT)
 
     def _match(self, row, _u):
+        it = _row_item(row)
+        if it.synthetic:
+            return True
         q = self.search.get_text().strip().lower()
         if not q:
             return True
-        d = _row_item(row).d
-        return (q in d["name"].lower() or q in d["cmd"].lower()
+        d = it.d
+        return (q in it.display.lower() or q in d["name"].lower() or q in d["cmd"].lower()
                 or q in d["user"].lower() or q == str(d["pid"]))
 
     # ------------------------------------------------------------ cells
 
-    def _factory(self, text_fn, xalign, heat_fn, agg, tree=False):
+    def _factory(self, key, text_fn, xalign, heat_fn, agg):
         f = Gtk.SignalListItemFactory()
+        is_name = key == "name"
 
         def setup(_f, li):
             lab = Gtk.Label(xalign=xalign, ellipsize=Pango.EllipsizeMode.END,
-                            single_line_mode=True)
+                            single_line_mode=True, hexpand=True)
             lab.add_css_class("cell")
             if xalign == 1.0:
                 lab.add_css_class("num")
             lab._heat = None
             lab._item = None
-            if tree:
-                exp = Gtk.TreeExpander(child=lab, indent_for_icon=True)
-                li.set_child(exp)
+            lab._row = None
+            if is_name:
+                box = Gtk.Box(spacing=6)
+                icon = Gtk.Image(pixel_size=16)
+                icon.set_margin_start(4)
+                box.append(icon)
+                box.append(lab)
+                lab._icon = icon
+                lab._box = box
+                li.set_child(Gtk.TreeExpander(child=box, indent_for_icon=True))
             else:
                 li.set_child(lab)
+
+        def parts(li):
+            child = li.get_child()
+            if is_name:
+                box = child.get_child()
+                return child, box.get_last_child()
+            return None, child
 
         def bind(_f, li):
             row = li.get_item()
             item = _row_item(row)
-            child = li.get_child()
-            exp = child if tree else None
-            lab = child.get_child() if tree else child
+            exp, lab = parts(li)
+            tree_row = row if isinstance(row, Gtk.TreeListRow) else None
             if exp is not None:
-                exp.set_list_row(row if isinstance(row, Gtk.TreeListRow) else None)
+                exp.set_list_row(tree_row)
+            header = item.section is not None
+            for w, cls in ((lab, "section-label" if is_name else "section-total"),):
+                if header:
+                    w.add_css_class(cls)
+                else:
+                    w.remove_css_class(cls)
+            if is_name:
+                icon = lab._icon
+                icon.set_visible(not header)
+                icon.remove_css_class("dim-icon")
+                if not header:
+                    gi = item.gicon()
+                    if gi is not None:
+                        icon.set_from_gicon(gi)
+                    else:
+                        icon.set_from_icon_name("applications-system-symbolic"
+                                                if item.kernel or item.d["user"] != ME
+                                                else "application-x-executable-symbolic")
+                        icon.add_css_class("dim-icon")
 
             def upd(*_):
-                collapsed_group = (self.tree_mode and item.nkids > 0
-                                   and isinstance(row, Gtk.TreeListRow)
-                                   and not row.get_expanded())
-                d = item.agg if (agg and collapsed_group) else item.d
-                text = text_fn(d)
-                if tree and collapsed_group:
-                    text = f"{text}  ({item.ndesc})"
+                collapsed = (tree_row is not None and not tree_row.get_expanded()
+                             and (header or (self.tree_mode and item.nkids > 0)))
+                d = item.agg if ((agg and collapsed) or item.synthetic) and not header else item.d
+                text = text_fn(item, d)
+                if is_name:
+                    if header:
+                        text = f"{text}  ({item.children.get_n_items()})"
+                    elif collapsed:
+                        text = f"{text}  ({item.ndesc})"
+                    if exp is not None:
+                        exp.set_hide_expander(not header and item.nkids == 0)
+                    if not item.synthetic:
+                        cmd = item.d["cmd"] or "kernel thread"
+                        lab._box.set_tooltip_text(f"{item.d['name']} · PID {item.d['pid']}\n{cmd}")
+                    else:
+                        lab._box.set_tooltip_text(None)
                 lab.set_text(text)
-                if exp is not None:
-                    exp.set_hide_expander(item.nkids == 0)
                 if heat_fn:
-                    cls = f"heat-{heat_fn(d)}"
+                    cls = None if header else f"heat-{heat_fn(d)}"
                     if cls != lab._heat:
                         if lab._heat:
                             lab.remove_css_class(lab._heat)
-                        lab.add_css_class(cls)
+                        if cls:
+                            lab.add_css_class(cls)
                         lab._heat = cls
             upd()
             lab._item = item
             lab._hid = item.connect("updated", upd)
-            lab._row = row if isinstance(row, Gtk.TreeListRow) else None
-            if lab._row is not None:
-                lab._rhid = lab._row.connect("notify::expanded", upd)
+            lab._row = tree_row
+            if tree_row is not None:
+                lab._rhid = tree_row.connect("notify::expanded", upd)
 
         def unbind(_f, li):
-            child = li.get_child()
-            lab = child.get_child() if tree else child
+            exp, lab = parts(li)
             if lab._item is not None:
                 lab._item.disconnect(lab._hid)
                 lab._item = None
-            if getattr(lab, "_row", None) is not None:
+            if lab._row is not None:
                 lab._row.disconnect(lab._rhid)
                 lab._row = None
-            if tree:
-                child.set_list_row(None)
+            if exp is not None:
+                exp.set_list_row(None)
 
         f.connect("setup", setup)
         f.connect("bind", bind)
@@ -1200,38 +1839,46 @@ class ProcessView(Gtk.Box):
 
     # ------------------------------------------------------------ actions
 
-    def selected(self):
+    def selected_item(self):
         obj = self.selection.get_selected_item()
-        return _row_item(obj).d if obj else None
+        it = _row_item(obj) if obj else None
+        return None if it is None or it.synthetic else it
+
+    def selected(self):
+        it = self.selected_item()
+        return it.d if it else None
 
     def _sel_changed(self):
-        d = self.selected()
-        has = d is not None
+        it = self.selected_item()
         for w in (self.sig_btn, self.kill_btn, self.end_btn):
-            w.set_sensitive(has)
-        if has:
-            self.sel_label.set_text(f"{d['name']}  ·  PID {d['pid']}  ·  parent {d['ppid']}"
-                                    f"  ·  {d['cmd'] or '[kernel thread]'}")
+            w.set_sensitive(it is not None)
+        if it is not None:
+            d = it.d
+            self.sel_label.set_text(f"{it.display}  ·  PID {d['pid']}  ·  {d['user']}"
+                                    f"  ·  {d['cmd'] or 'kernel thread'}")
         else:
             self.sel_label.set_text("No process selected")
 
     def send(self, sig):
         d = self.selected()
-        if not d:
-            return
+        if d:
+            self.send_to(d, sig)
+
+    def send_to(self, d, sig):
         name = signal.Signals(sig).name
+        who = ProcItem.name_for(d) if "argv0" in d else d["name"]
         try:
             os.kill(d["pid"], sig)
-            self.win.toast(f"Sent {name} to {d['name']} ({d['pid']})")
+            self.win.toast(f"Sent {name} to {who} ({d['pid']})")
         except ProcessLookupError:
-            self.win.toast(f"{d['name']} has already exited")
+            self.win.toast(f"{who} has already exited")
         except PermissionError:
             try:
                 subprocess.Popen(["pkexec", "kill", f"-{int(sig)}", str(d["pid"])])
-                self.win.toast(f"{d['name']} belongs to {d['user']} — asking for "
+                self.win.toast(f"{who} belongs to {d['user']} — asking for "
                                "administrator permission")
             except OSError:
-                self.win.toast(f"Permission denied for {d['name']} ({d['pid']})")
+                self.win.toast(f"Permission denied for {who} ({d['pid']})")
 
     # ------------------------------------------------------------ data
 
@@ -1251,6 +1898,7 @@ class ProcessView(Gtk.Box):
             newmap[key] = it
         dead = [it for key, it in self.items.items() if key not in newmap]
         self.items = newmap
+        self._structure()
         self._aggregate()
         # Re-sort on the fresh numbers before adding/moving rows; inserting
         # into a stale order trips GTK's sort-consistency check.
@@ -1261,10 +1909,13 @@ class ProcessView(Gtk.Box):
                 if ok:
                     it.container.remove(pos)
                 it.container = None
-        # New items, plus any existing ones whose parent changed.
-        self._place(added + [it for it in newmap.values() if it.container is not None])
+        self._place(list(self.groups.values()) + list(newmap.values()))
+        for g in self.groups.values():
+            g.emit("updated")
         for it in newmap.values():
             it.emit("updated")
+        for s in self.sections:
+            s.emit("updated")
         # Rows re-sort every tick and GTK keeps the view on the same row; if
         # the user was at the top, keep them at the top.
         if (at_top or self._scroll_top) and self.selection.get_n_items():
@@ -1273,11 +1924,15 @@ class ProcessView(Gtk.Box):
 
         c, m = d["cpu"], d["mem"]
         disk = sum(p["disk"] or 0 for p in procs)
-        self.columns["CPU"].set_title(f"CPU  {c['total']:.0f}%")
-        self.columns["Memory"].set_title(f"Memory  {m['used'] / m['total'] * 100:.0f}%")
-        self.columns["Disk"].set_title(f"Disk  {fmt_bytes(disk, 0)}/s")
+        vram = sum(g["vram_used"] for g in d["gpus"])
+        self.columns["cpu"].set_title(f"CPU  {c['total']:.0f}%")
+        self.columns["mem"].set_title(f"Memory  {m['used'] / m['total'] * 100:.0f}%")
+        self.columns["disk"].set_title(f"Disk  {disk / MB:.1f} MB/s")
+        gutil = [g["util"] for g in d["gpus"] if g["util"] is not None]
+        self.columns["gpu"].set_title(f"GPU  {max(gutil):.0f}%" if gutil else "GPU")
+        self.columns["vram"].set_title(f"GPU memory  {fmt_bytes(vram)}")
         self.summary.set_text(f"{len(procs)} processes  ·  {c['threads']} threads  ·  "
-                              f"load {c['load'][0]:.2f}  ·  up {fmt_uptime(c['uptime'])}")
+                              f"up {fmt_uptime(c['uptime'])}")
         self._sel_changed()
 
 
@@ -1301,6 +1956,9 @@ columnview.proc-table .cell { padding: 4px 8px; }
 .heat-3 { background-color: rgba(255, 165, 20, 0.28); }
 .heat-4 { background-color: rgba(255, 130, 10, 0.42); }
 .heat-5 { background-color: rgba(240, 80, 20, 0.58); }
+.section-label { font-weight: 700; font-size: 11pt; }
+.section-total { font-weight: 600; opacity: 0.8; }
+.dim-icon { opacity: 0.45; }
 """
 
 
@@ -1320,7 +1978,7 @@ class Window(Adw.ApplicationWindow):
         self.set_content(self.toasts)
 
         self.procs = ProcessView(self)
-        self.perf = PerfView()
+        self.perf = PerfView(self.procs.send_to)
         self.vstack.add_titled_with_icon(self.procs, "processes", "Processes",
                                          "view-list-symbolic")
         self.vstack.add_titled_with_icon(self.perf, "performance", "Performance",
