@@ -1,3 +1,5 @@
+> **Moved:** this project now lives in [Kim2091/cachyos-tools](https://github.com/Kim2091/cachyos-tools/tree/main/taskmon), together with GPU Launcher, Task Monitor and Boxkeeper. This repo is archived.
+
 # Task Monitor
 
 A dark, Windows Task Manager–style system monitor for Linux, built with
